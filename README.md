@@ -1,41 +1,135 @@
 # SHARP-7
 
-## Method
+SHARP-7 is a hybrid machine-learning framework for predicting hypoxemia during sedated gastrointestinal endoscopy. The model uses seven preprocedural predictors and combines calibrated probabilities from histogram-based gradient boosting (HistGBM) and XGBoost with a conditional rescue rule based on TabPFN and gradient boosting.
 
-- Patient-grouped, stratified five-fold development CV; equal-weight calibrated HistGBM/XGBoost backbone.
-- Lower threshold: largest OOF cutoff achieving sensitivity >= 0.75. Upper threshold: smallest OOF cutoff achieving specificity >= 0.85.
-- Below the lower threshold, both TabPFN and GBM must be positive to rescue a case. The upper threshold only stratifies positives. If upper <= lower, the gray zone is empty.
-- External probabilities are averaged across five fitted pipelines **per model**, then fused/classified using locked thresholds. External labels are never supplied to `fit`.
+## Predictors
 
-**Implementation choices requiring confirmation:** sigmoid calibration with five-fold patient-grouped inner OOF predictions (`ensemble=False`); training-fold median imputation for continuous features and mode imputation for binary features. These details were not specified in the supplied Supplementary Methods. HistGBM/XGBoost/GBM parameters follow the supplied nine-model parameter table; they are not verified hybrid-model settings. TabPFN uses the installed version's defaults and full outer training folds, not the older script's subsampled context. Record the TabPFN checkpoint and software environment used in the final analysis.
+The model uses the following variables in this order:
 
-TabPFN and GBM threshold rules are **required inputs**, because the document does not specify them. Each accepts `("sensitivity", target)`, `("specificity", target)` or `("fixed", verified_probability)`. No 80% constraint or 0.5 cutoff is assumed. Targets must come from the development analysis plan, never external validation performance. A specificity target of 1 may yield a cutoff just above 1 (no positive predictions).
+1. Neck circumference-to-height ratio
+2. Age
+3. Post-preoxygenation peripheral oxygen saturation (SpO2)
+4. Habitual snoring
+5. Chronic pain
+6. Ciprofol sedation
+7. Junior anaesthesiologist–junior endoscopist pairing
 
-## Use
+The last four predictors are binary and must be coded as 0 or 1. The outcome is coded as 1 for hypoxemia and 0 otherwise. Hypoxemia is defined as SpO2 below 92% for longer than 10 seconds during sedation.
 
-Python 3.11+; `pip install -r requirements.txt`. TabPFN requires its official pretrained checkpoint, any applicable model access authorization, and suitable hardware. CUDA is recommended for the full development cohort. No smaller substitute is silently used.
+## Repository contents
 
-```python
-import json
-import pandas as pd
-from sharp7 import SHARP7, FEATURES
+- `sharp7.py`: SHARP-7 model fitting, calibration, threshold selection, rescue classification, and prediction.
+- `mice_impute.R`: random-forest multiple imputation by chained equations.
+- `eight_models.py`: patient-grouped cross-validation and evaluation of eight conventional machine-learning models.
+- `test_sharp7.py`: workflow and integration tests for SHARP-7.
+- `test_eight_models.py`: tests for model evaluation, patient grouping, and clustered bootstrap sampling.
+- `requirements.txt`: Python dependencies.
 
-train = pd.read_csv("development.csv")
-external = pd.read_csv("external.csv")
-rules = json.load(open("rescue_rules.json", encoding="utf-8"))
-model = SHARP7(rules["sentinel"], rules["confirmatory"])
-model.fit(train[FEATURES], train["hypoxemia"], train["patient_id"])
-model.predict(external[FEATURES]).to_csv("external_predictions.csv", index=False)
-with open("thresholds.json", "w", encoding="utf-8") as f:
-    json.dump(model.thresholds_, f, indent=2)
+TabPFN is implemented as a component of the SHARP-7 hybrid model. Together with the eight models in `eight_models.py`, the repository contains the nine algorithms evaluated during model development.
+
+## Method overview
+
+- Stratified, patient-grouped five-fold cross-validation is used in the development cohort.
+- Missing predictors are handled within data partitions using random-forest MICE, with 20 imputed datasets and 50 iterations by default.
+- Imputation is fitted using predictor data from the training partition and applied to the corresponding held-out data without using held-out outcomes.
+- HistGBM and XGBoost probabilities are calibrated using inner out-of-fold predictions and combined with equal weights.
+- Operating thresholds are derived from development-cohort out-of-fold predictions.
+- Patients below the lower backbone threshold are classified as positive only when both TabPFN and gradient boosting meet their locked rescue thresholds.
+- Model parameters, calibration procedures, and thresholds are fixed before external validation.
+
+## Requirements
+
+- Python 3.13
+- R 4.1.1
+- R packages: `mice` and `ranger`
+- Python packages listed in `requirements.txt`
+
+Install the Python dependencies with:
+
+```bash
+python -m pip install -r requirements.txt
 ```
 
-Create `rescue_rules.json` with keys `sentinel` and `confirmatory`, each holding a two-element array `[rule_name, numeric_target]` based on your confirmed protocol. There is intentionally no fabricated default. Use the same locked model for all three external cohorts. Archive fitted pipelines and their runtime environment privately for reuse; do not place patient-containing artifacts on GitHub.
+Install the required R packages with:
 
-Input feature names and order are in `FEATURES`. The first three are numeric; the last four are 0/1 (1 = yes). Use the same neck-to-height units across cohorts, oxygen saturation in percent, and outcome 1 = SpO2 <92% for >10 seconds. Patient identifiers must be globally consistent; all records from a patient stay together. Missing predictors are allowed, missing outcomes/identifiers are not. Supply y/groups in the same row order as X. Features are treated as fixed; feature-selection code is outside this module.
+```r
+install.packages(c("mice", "ranger"))
+```
 
-`predict` returns each model's probability, the continuous backbone `risk_score`, the final binary `prediction` and `stratum`. AUROC/AUPRC/Brier scores evaluate `risk_score`; rescue changes binary classifications, not this continuous score. Rescue alone cannot improve its AUPRC. `oof_` is used to choose final operating thresholds; classification performance evaluated on those same OOF rows is not an unbiased internal validation of threshold selection. Use an additional outer evaluation loop for that purpose.
+TabPFN requires access to its pretrained model and suitable computing resources.
 
-Test status: synthetic integration/logic checks only; no full four-model clinical training or reproduction of published results has been performed. Dependency ranges are compatibility requirements, not an original-analysis lockfile; record exact versions after a full run (`pip freeze`).
+## Input data
 
-API references: [scikit-learn calibration](https://scikit-learn.org/stable/modules/calibration.html), [TabPFN](https://github.com/PriorLabs/TabPFN).
+The Python implementation expects the following internal feature names:
+
+```text
+neck_to_height_ratio
+age
+post_preoxygenation_spo2
+snoring
+chronic_pain
+ciprofol
+junior_clinician_dyad
+```
+
+Each row must have a binary outcome and a nonmissing patient identifier. All records from the same patient must use the same identifier so that they remain in the same cross-validation fold.
+
+## Evaluating the comparator models
+
+The eight conventional models can be evaluated from an Excel dataset using:
+
+```bash
+python eight_models.py development.xlsx \
+  --sheet Sheet1 \
+  --group-column patient_id \
+  --outcome-column hypoxemia \
+  --m 20 \
+  --maxit 50 \
+  --bootstrap 2000 \
+  --out results
+```
+
+This produces model-level performance estimates and out-of-fold predictions. Model-specific classification thresholds are selected from the pooled development out-of-fold predictions using the Youden index.
+
+## Fitting SHARP-7
+
+```python
+import pandas as pd
+from sharp7 import FEATURES, SHARP7
+
+development = pd.read_csv("development.csv")
+external = pd.read_csv("external.csv")
+
+model = SHARP7(
+    sentinel_rule=("fixed", 0.148),
+    confirmatory_rule=("fixed", 0.162),
+)
+
+model.fit(
+    development[FEATURES],
+    development["hypoxemia"],
+    development["patient_id"],
+)
+
+predictions = model.predict(external[FEATURES])
+predictions.to_csv("external_predictions.csv", index=False)
+```
+
+The rescue thresholds shown above correspond to the development out-of-fold thresholds used for TabPFN and gradient boosting. Thresholds must remain fixed during external validation and must not be selected using external outcomes.
+
+External predictors with missing values should first be completed using the same training-partition MICE procedure before calling `predict`.
+
+## Outputs
+
+`predict` returns:
+
+- probabilities from HistGBM, XGBoost, TabPFN, and gradient boosting;
+- the continuous calibrated backbone risk score;
+- the final binary SHARP-7 prediction; and
+- the assigned risk stratum.
+
+Threshold-independent metrics are calculated from the continuous backbone risk score. The rescue rule affects the final binary classification and its corresponding classification metrics.
+
+## Reproducibility and data privacy
+
+Use the same feature definitions, units, coding rules, random seed, software versions, and locked thresholds across development and external validation cohorts. Patient-level datasets and fitted artifacts containing patient information should not be uploaded to a public repository.
