@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.pkl
+*.joblib
+*.rds
+data/
+results/
+.Rhistory
+.codex-tmp/
